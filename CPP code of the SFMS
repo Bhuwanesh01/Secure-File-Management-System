@@ -1,0 +1,435 @@
+#include <iostream>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include <sstream>
+#include <filesystem>
+#include <iomanip>
+#include <random>
+#include <chrono>
+#include <windows.h>
+
+
+namespace fs = std::filesystem;
+
+const std::string USERS_DB = "users.db";
+const std::string FILES_DB = "files.db";
+const std::string DATA_DIR = "data";
+
+struct FileRecord {
+    int id;
+    std::string owner;
+    std::string filename;
+    std::string storedName;
+    std::string createdAt;
+};
+
+std::string trim(const std::string &s) {
+    size_t start = s.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) return "";
+    size_t end = s.find_last_not_of(" \t\r\n");
+    return s.substr(start, end - start + 1);
+}
+
+std::vector<std::string> split(const std::string &s, char delim) {
+    std::vector<std::string> parts;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, delim)) {
+        parts.push_back(item);
+    }
+    return parts;
+}
+
+std::string to_hex(std::size_t value) {
+    std::stringstream ss;
+    ss << std::hex << value;
+    return ss.str();
+}
+
+std::string random_hex(size_t length) {
+    static std::mt19937_64 rng(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count()
+    );
+    static const char *chars = "0123456789abcdef";
+    std::string result;
+    result.reserve(length);
+    for (size_t i = 0; i < length; ++i) {
+        result.push_back(chars[rng() % 16]);
+    }
+    return result;
+}
+
+std::string now_timestamp() {
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    std::stringstream ss;
+    ss << std::put_time(&tm, "%Y-%m-%d %H:%M:%S");
+    return ss.str();
+}
+
+std::string derive_key(const std::string &password, const std::string &salt) {
+    std::hash<std::string> hasher;
+    std::string combined = salt + password;
+    std::size_t h = hasher(combined);
+    std::string key = to_hex(h);
+    if (key.size() < 16) key.append(16 - key.size(), '0');
+    return key;
+}
+
+void xor_encrypt_decrypt(std::vector<unsigned char> &data, const std::string &key) {
+    if (key.empty()) return;
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] ^= static_cast<unsigned char>(key[i % key.size()]);
+    }
+}
+
+bool load_users(std::unordered_map<std::string, std::pair<std::string, std::string>> &users) {
+    users.clear();
+    std::ifstream in(USERS_DB);
+    if (!in.is_open()) return true;
+    std::string line;
+    while (std::getline(in, line)) {
+        line = trim(line);
+        if (line.empty()) continue;
+        auto parts = split(line, '|');
+        if (parts.size() != 3) continue;
+        std::string username = parts[0];
+        std::string salt = parts[1];
+        std::string pass_hash = parts[2];
+        users[username] = {salt, pass_hash};
+    }
+    return true;
+}
+
+bool save_user(const std::string &username, const std::string &salt, const std::string &pass_hash) {
+    std::ofstream out(USERS_DB, std::ios::app);
+    if (!out.is_open()) return false;
+    out << username << "|" << salt << "|" << pass_hash << "\n";
+    return true;
+}
+
+bool load_files(std::vector<FileRecord> &files) {
+    files.clear();
+    std::ifstream in(FILES_DB);
+    if (!in.is_open()) return true;
+    std::string line;
+    while (std::getline(in, line)) {
+        line = trim(line);
+        if (line.empty()) continue;
+        auto parts = split(line, '|');
+        if (parts.size() != 5) continue;
+        FileRecord fr;
+        fr.id = std::stoi(parts[0]);
+        fr.owner = parts[1];
+        fr.filename = parts[2];
+        fr.storedName = parts[3];
+        fr.createdAt = parts[4];
+        files.push_back(fr);
+    }
+    return true;
+}
+
+bool save_files(const std::vector<FileRecord> &files) {
+    std::ofstream out(FILES_DB, std::ios::trunc);
+    if (!out.is_open()) return false;
+    for (const auto &fr : files) {
+        out << fr.id << "|" << fr.owner << "|" << fr.filename << "|"
+            << fr.storedName << "|" << fr.createdAt << "\n";
+    }
+    return true;
+}
+
+int next_file_id(const std::vector<FileRecord> &files) {
+    int max_id = 0;
+    for (const auto &f : files) {
+        if (f.id > max_id) max_id = f.id;
+    }
+    return max_id + 1;
+}
+
+void register_user() {
+    std::unordered_map<std::string, std::pair<std::string, std::string>> users;
+    load_users(users);
+    std::string username;
+    std::cout << "Choose username: ";
+    std::getline(std::cin, username);
+    username = trim(username);
+    if (username.empty()) {
+        std::cout << "Username cannot be empty.\n";
+        return;
+    }
+    if (users.find(username) != users.end()) {
+        std::cout << "Username already exists.\n";
+        return;
+    }
+    std::string password, password2;
+    std::cout << "Choose password: ";
+    std::getline(std::cin, password);
+    std::cout << "Confirm password: ";
+    std::getline(std::cin, password2);
+    if (password != password2) {
+        std::cout << "Passwords do not match.\n";
+        return;
+    }
+    std::string salt = random_hex(16);
+    std::string key = derive_key(password, salt);
+    std::hash<std::string> hasher;
+    std::size_t h = hasher(key);
+    std::string pass_hash = to_hex(h);
+    if (!save_user(username, salt, pass_hash)) {
+        std::cout << "Failed to save user.\n";
+        return;
+    }
+    std::cout << "Registration successful.\n";
+}
+
+bool login(std::string &username_out, std::string &key_out) {
+    std::unordered_map<std::string, std::pair<std::string, std::string>> users;
+    load_users(users);
+    std::string username;
+    std::cout << "Username: ";
+    std::getline(std::cin, username);
+    username = trim(username);
+    auto it = users.find(username);
+    if (it == users.end()) {
+        std::cout << "Invalid username or password.\n";
+        return false;
+    }
+    std::string password;
+    std::cout << "Password: ";
+    std::getline(std::cin, password);
+    std::string salt = it->second.first;
+    std::string stored_hash = it->second.second;
+    std::string key = derive_key(password, salt);
+    std::hash<std::string> hasher;
+    std::size_t h = hasher(key);
+    std::string pass_hash = to_hex(h);
+    if (pass_hash != stored_hash) {
+        std::cout << "Invalid username or password.\n";
+        return false;
+    }
+    username_out = username;
+    key_out = key;
+    std::cout << "Logged in as " << username << ".\n";
+    return true;
+}
+
+void list_user_files(const std::string &username) {
+    std::vector<FileRecord> files;
+    load_files(files);
+    bool any = false;
+    std::cout << "Your files:\n";
+    for (const auto &f : files) {
+        if (f.owner == username) {
+            std::cout << f.id << ": " << f.filename << " (stored: " << f.storedName
+                      << ", uploaded " << f.createdAt << ")\n";
+            any = true;
+        }
+    }
+    if (!any) {
+        std::cout << "No files found.\n";
+    }
+}
+
+void encrypt_and_upload(const std::string &username, const std::string &key) {
+    std::string path;
+    std::cout << "Path of file to encrypt: ";
+    std::getline(std::cin, path);
+    path = trim(path);
+    if (!fs::exists(path) || !fs::is_regular_file(path)) {
+        std::cout << "File not found.\n";
+        return;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        std::cout << "Failed to open file.\n";
+        return;
+    }
+    std::vector<unsigned char> data(
+        (std::istreambuf_iterator<char>(in)),
+        std::istreambuf_iterator<char>()
+    );
+    in.close();
+    xor_encrypt_decrypt(data, key);
+    std::string storedName = random_hex(24) + ".bin";
+    std::string storedPath = (fs::path(DATA_DIR) / storedName).string();
+    std::ofstream out(storedPath, std::ios::binary);
+    if (!out.is_open()) {
+        std::cout << "Failed to write encrypted file.\n";
+        return;
+    }
+    out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    out.close();
+    std::vector<FileRecord> files;
+    load_files(files);
+    FileRecord fr;
+    fr.id = next_file_id(files);
+    fr.owner = username;
+    fr.filename = fs::path(path).filename().string();
+    fr.storedName = storedName;
+    fr.createdAt = now_timestamp();
+    files.push_back(fr);
+    if (!save_files(files)) {
+        std::cout << "Failed to update file database.\n";
+        return;
+    }
+    std::cout << "File encrypted and stored securely.\n";
+}
+
+void decrypt_file(const std::string &username, const std::string &key) {
+    std::vector<FileRecord> files;
+    load_files(files);
+    list_user_files(username);
+    std::string id_str;
+    std::cout << "Enter file ID to decrypt: ";
+    std::getline(std::cin, id_str);
+    id_str = trim(id_str);
+    if (id_str.empty()) {
+        std::cout << "Invalid ID.\n";
+        return;
+    }
+    int id = std::stoi(id_str);
+    FileRecord target;
+    bool found = false;
+    for (const auto &f : files) {
+        if (f.id == id && f.owner == username) {
+            target = f;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        std::cout << "File not found or access denied.\n";
+        return;
+    }
+    std::string storedPath = (fs::path(DATA_DIR) / target.storedName).string();
+    if (!fs::exists(storedPath)) {
+        std::cout << "Encrypted file missing.\n";
+        return;
+    }
+    std::ifstream in(storedPath, std::ios::binary);
+    if (!in.is_open()) {
+        std::cout << "Failed to open encrypted file.\n";
+        return;
+    }
+    std::vector<unsigned char> data(
+        (std::istreambuf_iterator<char>(in)),
+        std::istreambuf_iterator<char>()
+    );
+    in.close();
+    xor_encrypt_decrypt(data, key);
+    std::string outName;
+    std::cout << "Save decrypted file as (default: " << target.filename << "): ";
+    std::getline(std::cin, outName);
+    outName = trim(outName);
+    if (outName.empty()) outName = target.filename;
+    std::ofstream out(outName, std::ios::binary);
+    if (!out.is_open()) {
+        std::cout << "Failed to write decrypted file.\n";
+        return;
+    }
+    out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    out.close();
+    std::cout << "File decrypted and saved as " << outName << ".\n";
+}
+
+void delete_file_record(const std::string &username) {
+    std::vector<FileRecord> files;
+    load_files(files);
+    list_user_files(username);
+    std::string id_str;
+    std::cout << "Enter file ID to delete: ";
+    std::getline(std::cin, id_str);
+    id_str = trim(id_str);
+    if (id_str.empty()) {
+        std::cout << "Invalid ID.\n";
+        return;
+    }
+    int id = std::stoi(id_str);
+    bool changed = false;
+    std::string storedName;
+    std::vector<FileRecord> updated;
+    for (const auto &f : files) {
+        if (f.id == id && f.owner == username) {
+            storedName = f.storedName;
+            changed = true;
+            continue;
+        }
+        updated.push_back(f);
+    }
+    if (!changed) {
+        std::cout << "File not found or access denied.\n";
+        return;
+    }
+    save_files(updated);
+    std::string storedPath = (fs::path(DATA_DIR) / storedName).string();
+    if (fs::exists(storedPath)) {
+        std::error_code ec;
+        fs::remove(storedPath, ec);
+    }
+    std::cout << "File deleted.\n";
+}
+
+void user_session(const std::string &username, const std::string &key) {
+    while (true) {
+        std::cout << "\n1. Encrypt and upload file\n";
+        std::cout << "2. List my files\n";
+        std::cout << "3. Decrypt a file\n";
+        std::cout << "4. Delete a file\n";
+        std::cout << "5. Logout\n";
+        std::cout << "Choose: ";
+        std::string choice;
+        std::getline(std::cin, choice);
+        choice = trim(choice);
+        if (choice == "1") {
+            encrypt_and_upload(username, key);
+        } else if (choice == "2") {
+            list_user_files(username);
+        } else if (choice == "3") {
+            decrypt_file(username, key);
+        } else if (choice == "4") {
+            delete_file_record(username);
+        } else if (choice == "5") {
+            break;
+        } else {
+            std::cout << "Invalid choice.\n";
+        }
+    }
+}
+
+// int main() {
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
+
+    fs::create_directories(DATA_DIR);
+    while (true) {
+        std::cout << "\n1. Register\n";
+        std::cout << "2. Login\n";
+        std::cout << "3. Exit\n";
+        std::cout << "Choose: ";
+        std::string choice;
+        std::getline(std::cin, choice);
+        choice = trim(choice);
+        if (choice == "1") {
+            register_user();
+        } else if (choice == "2") {
+            std::string username, key;
+            if (login(username, key)) {
+                user_session(username, key);
+            }
+        } else if (choice == "3") {
+            break;
+        } else {
+            std::cout << "Invalid choice.\n";
+        }
+    }
+    return 0;
+}
